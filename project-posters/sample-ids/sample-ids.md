@@ -1,4 +1,4 @@
-# Project Poster: Hub-wide unique sample IDs
+# Project Poster: Sample IDs in combined model output
 
 - Date: 2026-11-09
 
@@ -8,213 +8,188 @@
 
 - Status: draft
 
-Design detail (function prototypes and their callers, mixed coarseness, the hash settings, recasting integer IDs, and samples shared across modeling tasks) is in the companion [design document](design.md).
-
 ## ❓ Problem space
 
 ### What are we doing?
 
-Defining a hubverse-wide format for sample `output_type_id`s, and the tooling that generates IDs in that format. A sample ID in the new format is:
+Making sample IDs usable once model output from several models and rounds is combined, and setting out which tools need what from them. A sample ID identifies a joint draw only within one submission file. Downstream tools that combine files either need the compound task ID set to tell samples apart, or need IDs that are unique in the combined data.
 
-- **unique** across models, rounds and modeling tasks;
-- **deterministic**: the same sample in the same context always gets the same ID, whoever generates it, whenever, and whatever else is in the table;
-- **parsable, for verification**: its segments split on `_`, so a tool can recompute each segment from the row and the config and check that it matches. The data already says which model, round and modeling task a row belongs to, so parsing is for checking that an ID was generated from the declared structure, not for reading that information out of it.
+The poster proposes two pieces:
 
-It also records the dependence structure the sample was drawn under:
-
-```
-3fa9c2e1b07d_2_042
-<hash>_<mt>_<index>
-```
-
-The hash identifies the context the sample was drawn in, down to its compound unit, and the modeling task segment and the index locate the sample within it. One generator serves every point where sample IDs are made or combined:
-
-- **Preparing a submission:** teams generate IDs for their samples instead of numbering them by hand, or start from a template of correctly structured samples generated from the hub config.
-- **Collecting data:** collected model output can be given IDs in the new format, whatever IDs were submitted, including integer IDs. This standardises the samples to one compound task ID set per modeling task across the dataset. The set is the configured one by default, read from the hub config or from the values stamped on collected data (see below), and can be overridden with a coarser one. Samples coarser than the set are split to it, and dependence beyond the set is dropped.
-- **Ensembling and scoring:** combined model output gets IDs that are unique across models and rounds, split to the compound task ID set the method needs.
-- **Casting to the sample subclass:** the sample subclass of `model_out_tbl` ([subclasses poster](../model-out-subclasses/model-out-subclasses.md)) can give samples IDs in the new format when it is constructed, for data not recast at collection. It uses the same generator and the values stamped on collected data ([stamping](../model-out-subclasses/model-out-subclasses.md#populating-config-derived-values), hubUtils [#310](https://github.com/hubverse-org/hubUtils/issues/310)), so the IDs are the ones recasting at collection would give. The set is the configured one by default, or a coarser one given to the constructor, which is accepted when every sample is complete at it.
+- **The compound task ID set as metadata.** The sample subclass of `model_out_tbl` (hubUtils [#344](https://github.com/hubverse-org/hubUtils/pull/344)) records the compound task ID set as an attribute, and scoring reads the dependence structure from it. Scoring needs no new IDs.
+- **Opt-in recasting** of sample IDs, for two uses: giving samples IDs that are unique across models and rounds, so combined data has no collisions; and bringing samples of mixed or coarser dependence structure to a unified compound task ID set, as ensembling needs. After the second, each ID is one draw under that compound task ID set, so tools no longer need the compound task ID set as metadata to use the data. It builds on `reindex_samples()` (hubUtils [#328](https://github.com/hubverse-org/hubUtils/issues/328)) and is available in `collect_hub()`.
 
 ### Key terms
 
 - **Sample ID**: the `output_type_id` of a row of output type `sample`. All rows that share a sample ID form one joint draw.
-- **Modeling task**: one entry of a round's `model_tasks` in `tasks.json`, a combination of task ID values with its own output types.
+- **`model_tasks` entry**: one entry of a round's `model_tasks` in `tasks.json`, with its own task IDs and output type settings, including its compound task ID set.
 - **Compound task ID set**: the task IDs whose values are fixed within one sample (`compound_taskid_set` in the config). The task IDs left out are the ones a sample is joint across.
-- **Compound unit**: one combination of values of the compound task ID set. A sample covers one compound unit, or several when it is coarser than the declared set.
-- **Coarser and finer samples**: a sample is coarser than the declared set when it is joint across more task IDs than the set leaves out, and finer when it is joint across fewer.
-- **Context hash**: the leading segment of a sample ID, a fixed-length hex hash of the model ID, the round ID and the values of the sample's compound unit, with their task ID names. The names record the declared compound task ID set.
+- **Compound modeling task**: the rows of one model that have the same combination of compound task ID values, that is, one value for each task ID in the compound task ID set ([docs](https://docs.hubverse.io/en/latest/user-guide/sample-output-type.html#compound-modeling-tasks)). In a round with `round_id_from_variable: true`, the compound task ID set includes the round ID task ID, so a compound modeling task is within one round (see What do we already know). hubValidations identifies each one in its check output by `compound_idx`. A sample covers one compound modeling task, or several when it is coarser than the compound task ID set.
+- **Coarser sample**: a sample that is joint across more task IDs than the compound task ID set leaves out, and so covers several compound modeling tasks.
+- **`joint` object**: sample output converted with `as_model_out_sample()` and a compound task ID set (hubUtils #344). Its class includes `joint`, and it stores the compound task ID set in its `compound_taskid_set` attribute.
+- **Recasting**: replacing the sample IDs of a `model_out_tbl` with new IDs, after the data is read.
 
 ### Why are we doing this?
 
-- **Sample IDs collide once data is combined.** A sample ID identifies a joint draw only within one submission file. Teams reuse the same IDs across models and rounds, so combined data holds the same ID for unrelated draws. Hashing the model, round and compound unit into the ID makes it unique across the hub.
-- **Reindexing after collection is not deterministic.** Today, code that combines samples has to reindex them, or group by model, round and compound task ID set alongside the ID. A reindexed ID depends on what else is in the table, so outputs reindexed separately can still collide when combined (hubEnsembles [#205](https://github.com/hubverse-org/hubEnsembles/issues/205), hubEvals [#101](https://github.com/hubverse-org/hubEvals/issues/101)). A hashed ID depends only on the sample's own context, so it is the same however the data is split.
-- **There is no convention for sample IDs.** A hub can describe the scheme it wants only in documentation ([reichlab/flu-metrocast#570](https://github.com/reichlab/flu-metrocast/issues/570)), and nothing checks that teams follow it. A shared generator, and later schema settings, give every team in a hub the same IDs for the same structure.
-- **Misindexing within a file is not caught.** Rows that share an ID are read as one joint draw, so IDs reused across locations by mistake declare independent draws joint across locations. Samples coarser than the compound task ID set are valid, so validation passes the file ([hubValidations #409](https://github.com/hubverse-org/hubValidations/issues/409#issuecomment-6627635951)). IDs generated from the declared structure prevent this.
+Each problem below names the tools it affects.
+
+- **Sample IDs collide once data is combined.** Teams reuse the same IDs across models and rounds, so combined data can have the same ID for unrelated draws. Each consumer works around this on its own. hubEnsembles prefixes sample IDs with the model ID (`make_sample_indices_unique()`). hubEvals keeps the model ID in each forecast unit it passes to scoringutils (hubEvals [#101](https://github.com/hubverse-org/hubEvals/issues/101)). Neither tool separates rounds explicitly. Rounds stay apart only when the compound task ID set the tool is given includes the round ID task ID, and neither tool checks that it does.
+- **Combined data does not stand on its own.** With the compound task ID set as metadata, a sample is identified by the model ID, the round ID, the compound task ID values and the sample ID together. That works inside R, where the subclass carries the compound task ID set. When the data is used outside R, or by a tool that does not read the attribute, an ID reused across compound modeling tasks reads as one sample. Recasting to a unified dependence structure addresses this. Unique IDs alone do not.
+- **Ensembling needs samples split to the compound task ID set.** When component samples are coarser than the compound task ID set, `linear_pool(n_output_samples = )` gives output samples that cover compound modeling tasks unevenly (hubEnsembles [#205](https://github.com/hubverse-org/hubEnsembles/issues/205)). Splitting coarser samples to the compound task ID set before ensembling avoids this.
 
 ### What are we _not_ trying to do?
 
-- Not changing submitted data. `collect_hub()` and other read paths do not rewrite submitted sample IDs unless asked to.
-- Not detecting compound task ID sets from data. The set is always declared in the config, or given explicitly as a coarser override.
-- Not requiring the new format in submissions. Hubs with integer sample IDs keep them, and their data can be recast to the new format, or reindexed, after it is read.
+- Not changing submitted data, and not requiring a new ID format in submissions. `collect_hub()` and other read paths do not rewrite sample IDs unless asked to.
+- Not detecting compound task ID sets from data. The compound task ID set is declared in the config, or given explicitly.
+- Not allowing sample IDs to be shared across `model_tasks` entries. That is a hub config and validation change, and a separate piece of work.
 
 ### How do we judge success?
 
-- A team can generate valid, hub-wide unique sample IDs for a submission file with one call, without choosing a numbering scheme.
-- Model output combined across models and rounds, with IDs from the generator, can be ensembled and scored without reindexing to make IDs unique.
-- Collected model output can be given IDs in the new format, in `collect_hub()` or as a separate step before ensembling or scoring, whatever IDs were submitted.
-- IDs do not change when values are added to a round's config.
-- Generated IDs validate in every listed hub with character sample IDs, once the hub sets `sample_id_hash` or raises its `max_length`.
-- Generating IDs for the same samples again gives the same IDs, whether before submission, after collection or before ensembling. The exception is samples submitted coarser than the set used later, which are split to that set and get new IDs.
-- Parts of a submission generated in separate calls (by modeling task, by subset, in chunks or with different compound task ID sets, which hubValidations [#400](https://github.com/hubverse-org/hubValidations/issues/400) allows) bind together without ID collisions.
-- A team can generate a template of correctly structured samples from the config alone.
+- Model output combined across models and rounds can be scored with the configured compound task ID set, without recasting.
+- Combined model output can be recast deterministically to IDs that are unique across models and rounds, in `collect_hub()` or as a separate step, whatever IDs were submitted. In the character and hash formats, a recast ID depends only on the sample's own model, round, submitted ID and, when a compound task ID set is given, compound task ID values, so outputs recast separately combine without collisions.
+- Model output whose samples are coarser than the configured compound task ID set, or mix coarseness within a `model_tasks` entry, can be recast to a unified compound task ID set before ensembling.
+- hubEnsembles uses the shared recasting function instead of `make_sample_indices_unique()`.
+- An ensemble submitted back to a hub has sample IDs that pass the hub's validation, including, in hubs with character sample IDs, an ensemble built in separate calls and bound together.
 
 ### What are possible solutions?
 
-A hash of the context a sample was drawn in, joined to an index that locates the sample within it. See "Ready to make it" for the design and the alternatives considered.
+Scoring reads the dependence structure from the compound task ID set stored on the sample subclass, so it needs no new sample IDs. Where IDs themselves have to carry more, sample IDs are recast after the data is read, not at submission. Recasting has two modes: unique IDs across models and rounds, or, given a compound task ID set, a unified dependence structure. See Proposed solution.
 
 ## ✅ Validation
 
 ### What do we already know?
 
+**What downstream tools use.** Checked against the code on 2026-12-01.
+
+- scoringutils takes the joint structure from `joint_across`, the task IDs left out of the compound task ID set. Within each group of rows it scores as one multivariate forecast, it pairs draws by row order, not by `sample_id` ([scoringutils #1284](https://github.com/epiforecasts/scoringutils/issues/1284)). hubEvals will order rows by sample ID before scoring (hubEvals [#163](https://github.com/hubverse-org/hubEvals/issues/163)).
+- `as_model_out_sample()` (hubUtils #344) identifies a sample by `model_id`, the compound task ID values and `output_type_id`, and stores the compound task ID set in the `compound_taskid_set` attribute. It errors when a sample does not have rows for every combination of values of the task IDs left out of the compound task ID set, within its compound modeling task. One compound task ID set describes every row of the object.
+- hubEnsembles' `linear_pool()` takes the compound task ID set as an argument. With `n_output_samples`, it draws that many samples for each combination of compound task ID values, divided evenly among the models that provided samples for it. It then prefixes each sample ID with the model ID (`make_sample_indices_unique()`), and renumbers numeric IDs as consecutive integers. The component sample IDs are kept, so a coarser component sample that was drawn in only some compound modeling tasks keeps one ID across them (hubEnsembles #205).
+- For rounds with `round_id_from_variable: true`, hubAdmin requires the round ID task ID in every sample compound task ID set ([hubAdmin #182](https://github.com/hubverse-org/hubAdmin/pull/182), merged). For rounds with `round_id_from_variable: false`, the round ID is only in the model output file name, so collected rows cannot always be linked to their round. How to record it is under discussion: a `round_id` column added at collection (hubData [#167](https://github.com/hubverse-org/hubData/issues/167)), or requiring every round to take its round ID from a declared `round_id` task ID (hubAdmin [#189](https://github.com/hubverse-org/hubAdmin/issues/189)).
+- hubValidations accepts coarser samples and validates them per compound modeling task (hubValidations #403).
+
 **What hubs submit today.** Of the 28 hubs listed on hubverse.io (configs fetched 2026-11-05), 15 accept samples and 11 have received them. A scan of their submitted sample IDs (all rounds for most hubs, recent rounds for the largest):
 
-| Hub | Type, `max_length` | Typical IDs | Samples per ID string | Models with an ID in several compound units |
+| Hub | Type, `max_length` | Typical IDs | Samples per ID string | Models with an ID in several compound modeling tasks |
 |---|---|---|---|---|
 | CDCgov covid19-forecast-hub | character, 15 | `AK_100` | 9.4 | 3 of 9 (across targets) |
 | CDCgov rsv-forecast-hub | character, 15 | `AK_100` | 5.0 | 3 of 8 (across targets) |
 | FluSight | character, 15 | `AK_1`, `AK00`, `US800` | 6.8 | 1 of 13 |
 | flu-metrocast | character, 20 | `S1`, `s001`, `colorado-springs100` | 2.1 | 12 of 15 |
-| variant-nowcast-hub | character, 15 | `AZ1`, `CA00`; the hub ensemble uses `UGA-multicastCA100` (over `max_length`) | 7.2 | none since a set was configured |
+| variant-nowcast-hub | character, 15 | `AZ1`, `CA00`; the hub ensemble uses `UGA-multicastCA100` (over `max_length`) | 7.2 | none since a compound task ID set was configured |
 | variant-nowcast-model-dev-retro | character, 15 | `UT20` | 12.9 | no set configured |
 | BDBV | integer | `1` to `100` | 22 | 10 of 11 |
 | four scenario modeling hubs | integer | none: `output_type_id` is `NA`, and samples are identified by `run_grouping` and `stochastic_run` | 1.6 to 2.3 | not comparable |
 
-"Samples per ID string" is the number of distinct (model, round, ID) combinations per distinct ID, so each ID string stands for that many unrelated samples once data is combined. An ID in several compound units is either a joint sample or a reused label, and the data cannot tell which. Many teams already put the compound unit into the ID by hand, as in `AK_100`.
+"Samples per ID string" is the number of distinct (model, round, ID) combinations per distinct ID, so each ID string stands for that many unrelated samples once data is combined. An ID in several compound modeling tasks is either a coarser sample or a reused label, and the data cannot tell which. Some teams already put the location into the ID by hand, as in `AK_100`, which starts with a state abbreviation.
 
-**The length the format needs.** With a 12-character hash, every hub with samples would need 18 characters: `max_samples_per_task` is between 100 and 600 everywhere, so the index takes 3 digits, and no round has more than 9 modeling tasks. Every character-ID hub except flu-metrocast would need to raise its `max_length`.
+### What do we need to answer?
+
+- **Feedback on the lookup table attribute** (see Recasting).
 
 ## 👍 Ready to make it
 
 ### Proposed solution
 
-#### The ID format
+#### The compound task ID set as metadata
 
-`<hash>_<mt>_<index>`, for example `3fa9c2e1b07d_2_042`.
+Scoring and other tools that work inside R read the dependence structure from the compound task ID set, which `as_model_out_sample()` stores on the object. Within a `joint` object, a sample is identified by `model_id`, the compound task ID values and `output_type_id`, so scoring needs no recasting. A `joint` object can still be recast with `reindex_samples()`, which reads the compound task ID set from its attribute (see Recasting).
 
-- **`<hash>`**: the context hash.
-- **`<mt>`**: the index of the modeling task within the round's `model_tasks`, counting from 1, zero-padded to the number of modeling tasks in the round.
-- **`<index>`**: the sample's position among the samples in its compound unit, counting from 1, zero-padded to the width of `max_samples_per_task`.
-- **`_` separates every segment**, so an ID parses without knowing the hash length, even though hex hashes contain digits. `-` is not used, because it already joins team and model in `model_id` and appears in date round IDs.
+One compound task ID set describes every row of an object. Where model output combines `model_tasks` entries with different compound task ID sets, a unified compound task ID set can usually be applied to all rows. For example, a hub has one `model_tasks` entry per target, each with the compound task ID set `reference_date` and `location`. For both targets together, `reference_date`, `location` and `target` is a unified compound task ID set, because no sample has rows for both targets. When `as_model_out_sample()` rejects a compound task ID set, its error proposes one under which every sample is complete, where one exists.
 
-What each part keeps apart:
+Where no unified compound task ID set exists, the user can divide the data into subsets by hand, choosing subsets that can each be converted with a unified compound task ID set of their own. No function does this for them currently. A user can also divide the data on purpose, to score subsets under different dependence structures (eg focusing on scoring only coarser samples using a coarser compound task ID set).
 
-| Part | Keeps apart | Why it is needed |
-|---|---|---|
-| #️⃣ Model ID (hashed) | samples from different models | teams reuse the same IDs across models |
-| #️⃣ Round ID (hashed) | samples from different rounds | teams reuse the same IDs across rounds |
-| #️⃣ Compound unit values, with their task ID names (hashed) | samples in different compound units, and samples generated with different sets | lets parts generated separately combine without collisions; the names record the compound task ID set, so calls with different sets (mixed coarseness) cannot collide |
-| `<mt>` | samples from different modeling tasks in one round | modeling tasks in a round can differ only on task IDs outside the compound task ID set, such as `target`, so their compound unit values can be the same |
-| `<index>` | samples in the same compound unit | the samples drawn for one compound unit |
+#### Recasting
 
-Including the unit values costs nothing in length, because the hash has a fixed length.
+`reindex_samples()` in hubUtils (extending #328) replaces the sample IDs of a `model_out_tbl`. It has two modes, one for each use of recasting.
 
-#### One declared set per modeling task
+In the example, a hub's rounds take their round ID from `reference_date` (`round_id_from_variable: true`), and its compound task ID set is `reference_date` and `location`. For round `2025-01-04`, `team1-model` submits sample `7` with rows in locations `US` and `01`, so the sample is coarser than the compound task ID set.
 
-Each call generates IDs for one compound task ID set per modeling task. By default this is the set in the config. A caller can override it with an explicit coarser set. Every sample is made to conform to the set used:
+| `location` | submitted ID | unique IDs | unified dependence structure |
+|---|---|---|---|
+| `US` | `7` | `team1-model_2025-01-04_7` | `team1-model_2025-01-04_US_7` |
+| `01` | `7` | `team1-model_2025-01-04_7` | `team1-model_2025-01-04_01_7` |
 
-- a sample that matches the set keeps its rows together;
-- a coarser sample is split to the set, with a message that dependence beyond the set was dropped;
-- a finer sample is an error.
+- **Unique IDs, without a compound task ID set.** A new ID is the model ID, the round ID and the submitted ID. The sample keeps one ID in both locations, as submitted, so no dependence is lost. The ID alone does not fix the dependence structure. Given the configured compound task ID set, a tool treats the two rows as two samples, one per location. Given `reference_date` only, it treats them as one draw across both locations. Downstream use therefore still needs a single compound task ID set.
+- **A unified dependence structure, with a compound task ID set.** A new ID is the model ID, the compound task ID values and the submitted ID. The round ID is added when the round ID task ID is not in the compound task ID set. The sample is split into one sample per location, with a message that dependence beyond the compound task ID set was dropped. Each new ID is one draw under that compound task ID set, so downstream tools can use the data without it. This is what ensembling over the configured structure needs. When the input is a `joint` object, the compound task ID set is read from its attribute.
 
-The hash always records the declared set. A modeling task that mixes coarseness (allowed by hubValidations #404) gets its IDs from separate calls, one per set ([design](design.md#mixed-coarseness-within-a-modeling-task)).
+`reindex_samples()` returns readable character IDs, as in the table, by default (`format = "character"`). This applies to submitted integer IDs too. Readable IDs are often longer than a hub's `max_length`, which is 15 to 20 characters in the hubs scanned above, so output that is submitted back to a hub, such as an ensemble, needs one of two other formats:
 
-#### Compound units in the hash
+- **`format = "hash"`** gives, as the whole ID, a hex hash of the same parts as the readable ID, `hash_length` characters long, 12 by default. The IDs are deterministic, like readable IDs, so parts of an ensemble built in separate calls, for example one per target, bind together without collisions. The caller chooses `hash_length` to fit the hub's `max_length`. With 12 characters and 20,000 distinct samples in one file, the chance that any two IDs collide is below one in a million. Output submitted back to a hub with `type: integer` sample IDs cannot use it, because a hex hash contains letters. Recasting for use in R, such as in `collect_hub()`, can use any format, whatever the hub's sample ID type.
+- **`format = "integer"`** gives consecutive integers, which fit any hub's `type` and `max_length`. The numbers depend on the rest of the table, so an ensemble has to be reindexed in one call: parts reindexed separately get the same IDs.
 
-The hash covers the sample's model, round and compound unit values, so every compound unit has its own hash. Within a unit, samples are numbered from 1 in the order of their submitted IDs. For example, with a compound task ID set of `origin_date` and `location`, location `01`'s samples are `3fa9c2e1b07d_1_001` to `_100`, and location `02`'s start again at `9c04e1d2a7f3_1_001`.
+`collect_hub()` gains an opt-in argument that recasts while collecting, using each `model_tasks` entry's configured compound task ID set when splitting. hubData attaches these config values to collected data (hubUtils [#310](https://github.com/hubverse-org/hubUtils/issues/310)), so `reindex_samples()` can read them without the hub config. hubEnsembles replaces `make_sample_indices_unique()` with `reindex_samples()`, split to the compound task ID set (hubEnsembles #205).
 
-An ID therefore depends only on the sample's own values. Parts of a submission generated separately combine without collisions, and adding a value to a round's config does not change existing IDs.
-
-#### Samples shared across modeling tasks (optional add-on)
-
-This add-on can be delivered after the core ID format. It is in this poster because its config setting is related to the hash setting and worth designing alongside it.
-
-**Why.** In flu-scenario-modeling-hub, each target with samples is its own modeling task, and the hub [asks teams](https://github.com/midas-network/flu-scenario-modeling-hub/blob/main/model-output/README.md) to give the same sample tag to every target that comes from the same trajectory. Those samples span modeling tasks, which hubValidations rejects (`check_tbl_spl_mt_unique()`, [#336](https://github.com/hubverse-org/hubValidations/pull/336)), so the hub relies on custom validation. Allowing shared samples would let hubs like this express the structure they want and use the standard tools.
-
-**What it adds.** An opt-in config setting lists groups of modeling tasks in a round that may share samples. A shared sample carries one ID in the rows of every modeling task it covers. Its ID drops the `<mt>` segment and hashes the group instead, so the shape of an ID declares whether a sample is shared, and validation can tell intended sharing from IDs reused by mistake. The setting, its conditions and the IDs are set out in the [design document](design.md#samples-shared-across-modeling-tasks).
-
-#### Hash settings in the config
-
-The first release takes the hash length as a function argument, with a default. Longer term, it becomes a hub-level setting in the schema, so that every team in a hub generates IDs the same way. It is an optional `sample_id_hash` object at the top level of `tasks.json`, next to `output_type_id_datatype`, and applies to every modeling task with character sample IDs:
-
-```json
-{
-  "schema_version": "...",
-  "output_type_id_datatype": "auto",
-  "sample_id_hash": { "length": 12 },
-  "rounds": [...]
-}
+```r
+reindex_samples(
+  model_out_tbl,
+  compound_taskid_set = NULL,
+  round_id_col = NULL,
+  format = c("character", "hash", "integer"),
+  hash_length = 12L
+)
 ```
 
-The length is 12 characters by default, which keeps the chance of any ID collision small even in a hub with a million compound units. It should not change once a hub has data, because regenerating IDs with a different length changes them.
+- **`compound_taskid_set`**: `NULL` to keep samples as submitted, or a character vector of task IDs to split to. The attribute of a `joint` object is used when this is `NULL`.
+- **`round_id_col`**: `NULL` for the hub's round ID column, following the rule in hubUtils #310.
+- **`hash_length`**: the number of hex characters in a hashed ID. Used only with `format = "hash"`.
+- Rows of other output types are returned unchanged.
 
-It is either one or the other: a hub sets `sample_id_hash`, and the expected length and pattern of sample IDs follow from it, or it sets `max_length` and `pattern` per modeling task, as hubs with free-form character IDs do now. Config validation rejects both. The rules, the collision odds and the `max_length` to use before a hub sets `sample_id_hash` are in the [design document](design.md#hash-settings).
-
-#### Integer-ID hubs
-
-A hash cannot be stored in an integer ID, so hubs with integer sample IDs keep them in submissions. After the data is read, its IDs can be recast to character IDs in the new format, in `collect_hub()` or before ensembling or scoring. Where the IDs must stay integers, reindexing (proposed in hubUtils #328) gives consecutive integers that are unique within the `model_out_tbl`.
+**Lookup table (for feedback).** `reindex_samples()` could store a lookup table as an attribute, `sample_id_lookup`, with one row per recast sample: the new ID, `model_id`, the round ID, the submitted ID and, when a compound task ID set was given, the compound task ID values. It traces each recast sample back to the submitted draw without parsing the new ID, which is not reliable because submitted IDs can contain `_`. A coarser sample that was split appears as several new IDs for one submitted ID. Tools outside R do not read the table, and a CSV file does not keep it. A column with the submitted ID would travel with the data, but it is a column a `model_out_tbl` does not otherwise have.
 
 #### Functions
 
 | Function | Package | Does |
 |---|---|---|
-| `hub_hash()` | hubUtils | Hashes named components to fixed-length hex strings. Knows nothing about hubs. |
-| `create_hub_spl_ids()` | hubUtils, re-exported by hubValidations | Replaces the sample IDs in a submission file or `model_out_tbl` with IDs in the new format ([#409](https://github.com/hubverse-org/hubValidations/issues/409)). Optionally prints the `tasks.json` settings that validate them. |
-| `submission_tmpl_samples()` | hubValidations | Generates sample rows from the declared structure in the config, with plain indexes or hashed IDs. |
-
-`create_hub_spl_ids()` lives in hubUtils so that hubData, the subclasses and the downstream packages can all call it. Prototypes and arguments are in the [design document](design.md#functions).
+| `as_model_out_sample()` | hubUtils (#344) | Records the compound task ID set of joint sample output. Unchanged by this poster. |
+| `reindex_samples()` | hubUtils (#328, extended) | Recasts sample IDs, with or without splitting to a compound task ID set, as readable, hashed or integer IDs. |
+| `hub_hash()` | hubUtils | Hashes the parts of a recast ID (model ID, round ID, compound task ID values and submitted ID) to a fixed-length hex string, for `format = "hash"`. |
+| `collect_hub()` | hubData | Gains an opt-in argument that recasts while collecting. |
 
 #### Alternatives considered
 
-- **Reindexing only** (hubUtils #328): reindexing is a valid conversion whenever the model ID, round ID and compound task ID set are known, either from the attributes `collect_hub()` is planned to stamp on collected data ([`model_out_tbl` subclasses poster](../model-out-subclasses/model-out-subclasses.md), hubUtils #310) or supplied by hand. Given a set, it also splits coarser samples to it, which ensembling needs (hubEnsembles #205). A reindexed ID depends on what else is in the table, so it does not replace a hub-wide format.
-- **Detected rather than declared sets**: rejected. One declared set per modeling task, with coarser sets by explicit override.
-- **Indexing compound units by their position in the config**: rejected. Positions shift when values are added to or missing from the config, which changes IDs for the same samples, as in [example-complex-forecast-hub#42](https://github.com/hubverse-org/example-complex-forecast-hub/issues/42).
+- **Hashed sample IDs at submission**, generated by teams, with the hash covering the model, the round and the compound task ID values. Beyond what recasting gives, a hash would record the compound task ID set a team intended for each sample. That needs a schema setting, every hub raising `max_length` and teams generating IDs with the tool, and it does not apply to data already submitted. `format = "hash"` in `reindex_samples()` is a different, smaller thing: a hash used only to shorten recast IDs.
+- **Integer reindexing as the default.** Its IDs depend on the rest of the table, so outputs reindexed separately can collide when combined. It stays as `format = "integer"`, for hubs with integer sample IDs.
+- **Detecting compound task ID sets from data.** The compound task ID set is declared in the config, or given explicitly.
 
 ### Visualize the solution
 
 ```
 hubUtils
-  ├── hub_hash()                        named components -> fixed-length hex
-  ├── get_spl_hash_settings()           the hub's hash setting, from the config or the stamp
-  └── create_hub_spl_ids()              submission file or model_out_tbl -> new IDs
-        uses hub_hash() once per (model, round, compound unit)
+  ├── as_model_out_sample()    records compound_taskid_set (#344)
+  ├── reindex_samples()        new IDs from model + round + submitted ID,
+  │                            plus compound task ID values when given a
+  │                            compound task ID set; format "character",
+  │                            "hash" or "integer"
+  └── hub_hash()               fixed-length hex hashes, for format "hash"
 
-hubValidations
-  ├── create_hub_spl_ids()              re-exported from hubUtils
-  └── submission_tmpl_samples()         config -> sample rows, plain or hashed IDs
-
-schemas / hubAdmin
-  ├── sample_id_hash at the top level of tasks.json
-  ├── validate_config(): sample_id_hash, or max_length and pattern, not both
-  └── default max_length 25 until a hub sets sample_id_hash
+hubData
+  └── collect_hub()            opt-in recasting, compound task ID sets
+                               from config values attached at collection (#310)
 
 consumers
-  ├── hubData: opt-in recasting in collect_hub(), using the set stamped by hubUtils #310
-  ├── hubEnsembles, hubEvals: recast, or set as argument, before ensembling or scoring
-  └── hubUtils subclasses: opt-in recasting in as_model_out_sample(), using hub_meta
+  ├── hubEvals                 scores joint objects; orders rows by
+  │                            sample ID (#163)
+  └── hubEnsembles             reindex_samples() split to the compound task
+                               ID set before pooling (#205); "hash" or
+                               "integer" for output submitted to a hub
+
 ```
 
 ### Scale and scope
 
 - **Team:** Anna Krystalli (owner); others TBD.
-- **Repos touched:** hubUtils, hubValidations, schemas, hubAdmin, hubTemplate, hubDocs; consumers in hubData, hubEnsembles and hubEvals.
-- **Phasing:** (1) `hub_hash()` and `create_hub_spl_ids()` in hubUtils, with the hash length as an argument with a default; (2) recasting in `collect_hub()` and the downstream packages, and the template function; (3) the hub-level hash setting in the schema, read by the functions as defaults.
-- **Dependencies:** the schema change for the hub-level hash setting; hubValidations #403 and #404 for validating coarser and mixed samples; hubUtils #310 for the set, and the hash setting, stamped on collected data; task ID subsets in grid expansion and modeling task matching (hubValidations [#422](https://github.com/hubverse-org/hubValidations/issues/422)).
+- **Repos touched:** hubUtils, hubData, hubEnsembles, hubDocs.
+- **Phasing:** (1) `reindex_samples()` in hubUtils; (2) recasting in `collect_hub()` and hubEnsembles.
+- **Dependencies:** hubUtils #344 for the sample subclass; hubUtils #310 for the compound task ID sets attached to collected data.
 - **Related work, all open unless noted:**
-  - hubValidations [#403](https://github.com/hubverse-org/hubValidations/pull/403) (PR): validate samples per compound unit and accept coarser samples.
-  - hubValidations [#404](https://github.com/hubverse-org/hubValidations/pull/404) (PR): allow samples of different coarseness within one modeling task ([#400](https://github.com/hubverse-org/hubValidations/issues/400)).
-  - hubValidations [#410](https://github.com/hubverse-org/hubValidations/pull/410) (PR): validate sample IDs against the configured `type` and `max_length`.
-  - hubValidations [#413](https://github.com/hubverse-org/hubValidations/pull/413) (PR): build the sample index once for all sample checks.
-  - schemas [#138](https://github.com/hubverse-org/schemas/issues/138): restrict the characters allowed in character sample IDs, with an optional `pattern`.
-  - schemas [#139](https://github.com/hubverse-org/schemas/issues/139): an `allow_overlapping_samples` config property.
-  - hubUtils [#310](https://github.com/hubverse-org/hubUtils/issues/310): config-derived values per modeling task, stamped on collected data.
   - hubUtils [#328](https://github.com/hubverse-org/hubUtils/issues/328): reindex sample IDs in a `model_out_tbl`.
-  - hubAdmin [#168](https://github.com/hubverse-org/hubAdmin/pull/168) (merged): modeling tasks in a round must be distinguishable.
+  - hubUtils [#344](https://github.com/hubverse-org/hubUtils/pull/344) (PR): `as_model_out_*()` constructors.
+  - hubUtils [#310](https://github.com/hubverse-org/hubUtils/issues/310): config-derived values per `model_tasks` entry, attached to collected data.
+  - hubData [#167](https://github.com/hubverse-org/hubData/issues/167): add a `round_id` column when rounds do not share a round ID task ID.
+  - hubAdmin [#189](https://github.com/hubverse-org/hubAdmin/issues/189): require every round to take its round ID from a declared `round_id` task ID.
+  - hubEnsembles [#205](https://github.com/hubverse-org/hubEnsembles/issues/205): `linear_pool()` output samples cover compound modeling tasks unevenly.
+  - hubEvals [#101](https://github.com/hubverse-org/hubEvals/issues/101): validation of `compound_taskid_set` for sample scoring.
+  - hubEvals [#163](https://github.com/hubverse-org/hubEvals/issues/163): `as_scoringutils_forecast()` methods on the subclasses.
+  - scoringutils [#1284](https://github.com/epiforecasts/scoringutils/issues/1284): multivariate sample scores pair draws by row order.
+  - hubValidations [#403](https://github.com/hubverse-org/hubValidations/pull/403) (merged): validate samples per compound modeling task and accept coarser samples.
+  - hubValidations [#404](https://github.com/hubverse-org/hubValidations/pull/404) (PR): allow samples of different coarseness within one `model_tasks` entry.
