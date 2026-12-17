@@ -6,7 +6,7 @@
 
 - Team: Anna Krystalli, Ruarai Tobin (ACEFA), Matthew Cornell, Nicholas Reich
 
-- Status: draft
+- Status: approved
 
 ## ❓ Problem space
 
@@ -154,7 +154,7 @@ Phased, with later phases started only as a hub needs them. ACEFA will lead the 
 
 **Phase 1: minimum GitLab port.**
 
-1. The file listing in hubValidations taken from `git diff`, so `validate_pr()` and `validate_target_pr()` will work on any forge (hubverse).
+1. The file listing in hubValidations taken from `git diff`, so `validate_pr()` and `validate_target_pr()` will work on any forge (hubverse). A new `base_ref` argument will select it. Without it, the functions will list files through the GitHub API as today, so the GitHub actions will not change.
 2. A GitLab version of the results comment, posting to merge request notes with a project access token (ACEFA).
 3. Pipeline templates for config, submission and target data validation, running in a public R image with a package cache, with the `extra_packages` and `extra_repositories` inputs for custom validation dependencies (ACEFA).
 4. Small changes to the shared `validate.R` scripts so they also run on GitLab. Today they print GitHub's error annotations (`::error::` lines) and write a job summary to a file only GitHub provides. After the change, when running on GitLab, they will print plain error messages instead and skip the job summary (hubverse).
