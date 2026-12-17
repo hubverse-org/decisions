@@ -112,7 +112,13 @@ Sample scoring was scoped as Sprint C of the [eval metrics expansion poster](../
 - **Where samples are converted to quantiles.**
   - **In Python, in hub-dashboard-predtimechart.** Pros: the forecast data build stays in Python. The conversion is a groupby-quantile in pandas, as in [metrocast-dashboard#35](https://github.com/reichlab/metrocast-dashboard/pull/35), and pandas' default method matches that of `stats::quantile()`, so values would match hubUtils `convert_output_type()`. Cons: a second implementation to keep in step with hubUtils.
   - **In R, with hubUtils `convert_output_type()`.** Pros: one tested implementation. The conversion could run in the hubPredEvalsData-docker image the evaluations build already uses, so R would need no separate install. Cons: the forecast data build would depend on an R step, and pulling the image adds build time. Calling R from Python, with rpy2, would still need R installed.
-- **Models that submit both quantiles and samples for one target.** Which of the two does the forecast plot show? Submitted quantiles are the obvious default, as they need no conversion. Which output type each metric is computed from is a separate question, which phase 1 answers with a fixed order.
+- **Models that submit both quantiles and samples for one target.** Which of the two does the forecast plot show? Submitted quantiles are the obvious default, as they need no conversion. Alternatively, the hub administrator could set the output type to plot in `predtimechart-config.yml`, so that every model's intervals are computed the same way, for example when most models submit only samples:
+
+  ```yaml
+  plot_output_type: sample   # quantile (default) or sample
+  ```
+
+  A model that submits only one of the two would be plotted from that one. Which output type each metric is computed from is a separate question, which phase 1 answers with a fixed order.
 
 ## 👍 Ready to make it
 
