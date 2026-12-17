@@ -112,10 +112,10 @@ Sample scoring was scoped as Sprint C of the [eval metrics expansion poster](../
 - **Where samples are converted to quantiles.**
   - **In Python, in hub-dashboard-predtimechart.** Pros: the forecast data build stays in Python. The conversion is a groupby-quantile in pandas, as in [metrocast-dashboard#35](https://github.com/reichlab/metrocast-dashboard/pull/35), and pandas' default method matches that of `stats::quantile()`, so values would match hubUtils `convert_output_type()`. Cons: a second implementation to keep in step with hubUtils.
   - **In R, with hubUtils `convert_output_type()`.** Pros: one tested implementation. The conversion could run in the hubPredEvalsData-docker image the evaluations build already uses, so R would need no separate install. Cons: the forecast data build would depend on an R step, and pulling the image adds build time. Calling R from Python, with rpy2, would still need R installed.
-- **Models that submit both quantiles and samples for one target.** Which of the two does the forecast plot show? Submitted quantiles are the obvious default, as they need no conversion. Alternatively, the hub administrator could set the output type to plot in `predtimechart-config.yml`, so that every model's intervals are computed the same way, for example when most models submit only samples:
+- **Models that submit both quantiles and samples for one target.** Which of the two does the forecast plot show? Submitted quantiles are the obvious default, as they need no conversion. Alternatively, the hub administrator could set the output type that intervals are computed from in `predtimechart-config.yml`, so that every model's intervals are computed the same way, for example when most models submit only samples:
 
   ```yaml
-  plot_output_type: sample   # quantile (default) or sample
+  interval_output_type: sample   # quantile (default) or sample
   ```
 
   A model that submits only one of the two would be plotted from that one. Which output type each metric is computed from is a separate question, which phase 1 answers with a fixed order.
@@ -130,7 +130,14 @@ Phased, so that each phase is releasable on its own:
 2. **Sample summaries in the forecast visualisation.** Samples will be summarised to the quantiles of the offered intervals, in Python or in R (see What do we need to answer?), and hub-dashboard-predtimechart will include step-ahead targets with sample output. It will also need to support hubs with no `horizon` task ID, such as Flu MetroCast, as its config requires a `horizon` column. predtimechart will not change. A legend note, such as "Intervals were computed from samples from the submitted predictive distributions", is optional, and would need a small change to predtimechart. See the [worked example](#worked-example-flu-metrocast).
 3. **Joint sample scoring, one compound task ID set per target.** hubPredEvalsData will read the target's compound task ID set, leave joint metrics out of disaggregations by task IDs the samples are joint across, drop incomplete samples and score joint metrics on the rest. When a user selects a joint metric and a task ID its samples are joint across, predevals will either show a message in place of the plot, or not offer the joint metric in the "Metric" dropdown, depending on the option chosen (see What do we need to answer?). A target whose modeling tasks declare different sets will get marginal metrics only, and the build log will report why. Joint scores share the limitation for models that submit different horizons, which relative skill does not correct for in them ([decisions#53](https://github.com/hubverse-org/decisions/issues/53)). Marginal and joint sample scores will need separate count columns. See the [worked example](#worked-example-flu-metrocast) for what this means for Flu MetroCast. Depends on hubUtils [#342](https://github.com/hubverse-org/hubUtils/issues/342) and [#284](https://github.com/hubverse-org/hubUtils/issues/284).
 4. **Joint sample scoring, sets that differ between modeling tasks.** Joint metrics for targets whose modeling tasks declare different sets, scored with a set per modeling task. hubPredEvalsData will read model output with `collect_hub()`, which will attach `hub_meta` ([hubData#160](https://github.com/hubverse-org/hubData/issues/160)). Depends on [hubEvals#158](https://github.com/hubverse-org/hubEvals/issues/158) and hubData#160.
-5. **Trajectories.** Spaghetti plots in predtimechart, for targets whose samples are joint across horizons.
+5. **Trajectories.** Spaghetti plots in predtimechart, for targets whose samples are joint across horizons. The hub administrator turns them on in `predtimechart-config.yml`:
+
+   ```yaml
+   show_trajectories: true
+   n_trajectories: 10   # trajectories plotted per model, 10 by default
+   ```
+
+   Without `show_trajectories`, the plot shows intervals only. hub-dashboard-predtimechart will add trajectories only for targets whose compound task ID set in `tasks.json` makes the samples joint across horizons, and the build log will report the targets it skipped. If no target qualifies, config validation will fail. `n_trajectories` limits how many of each model's samples are written to the forecast JSON (the first `n_trajectories`, or chosen at random), as the JSON otherwise grows by one array per sample. In the plot, users will switch between intervals and trajectories.
 6. **Information on robustness for dashboard users.** Information for dashboard users on how robust the scores are when models submit different horizons, and which metrics are best to focus on, for example a warning. Not defined yet (see [decisions#53](https://github.com/hubverse-org/decisions/issues/53)).
 
 ### Scale and scope
